@@ -44,6 +44,29 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+
+class _FermaxPushReceiver(PushReceiver):
+    """PushReceiver that notices when the server closes the connection.
+
+    The upstream `__read` ignores the empty reads returned by a closed socket, so
+    it loops forever, hogging the GIL and freezing Home Assistant. Raising instead
+    triggers the library's own reconnect handling.
+
+    Can be removed once https://github.com/olijeffers0n/push_receiver/pull/2 is
+    released and the pinned version is updated.
+    """
+
+    # Overrides the name-mangled private method `PushReceiver.__read`.
+    def _PushReceiver__read(self, size):
+        buf = b""
+        while len(buf) < size:
+            chunk = self.socket.recv(size - len(buf))
+            if not chunk:
+                raise ConnectionResetError("FCM socket closed by the server")
+            buf += chunk
+        return buf
+
+
 class FermaxPushListener:
     """Manages the connection and push notifications from Fermax."""
 
@@ -189,7 +212,7 @@ class FermaxPushListener:
             future = asyncio.run_coroutine_threadsafe(self._async_listener_setup(), self.hass.loop)
             future.result()
 
-            self._receiver = PushReceiver(self._fcm_credentials, list(self._processed_ids))
+            self._receiver = _FermaxPushReceiver(self._fcm_credentials, list(self._processed_ids))
             _LOGGER.info("Listening for incoming notifications...")
             self._receiver.listen(self._on_notification)
         except Exception:
