@@ -114,7 +114,9 @@ class _StoppablePushReceiver(PushReceiver):
         # The library loops on recv() until it has `size` bytes. When Google
         # closes the connection recv() returns b"" forever, so that loop spins
         # at 100% CPU and the reconnect logic never runs (issue #7). Treat an
-        # empty read as a reset: the library then reconnects.
+        # empty read as a reset: the library then reconnects. Can be removed
+        # once https://github.com/olijeffers0n/push_receiver/pull/2 is released
+        # and the pinned version is updated.
         buf = b""
         while len(buf) < size:
             chunk = self.socket.recv(size - len(buf))
