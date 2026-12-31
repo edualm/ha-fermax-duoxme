@@ -3,36 +3,34 @@ import asyncio
 import logging
 from typing import Optional
 
-from aiohttp import web
-
-from homeassistant.components.camera import Camera, CameraEntityFeature
+from homeassistant.components.camera import Camera
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
+from homeassistant.helpers.dispatcher import (
+    async_dispatcher_connect,
+    async_dispatcher_send,
+)
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.components.http import HomeAssistantView
-from homeassistant.helpers.network import get_url
-from homeassistant.requirements import async_process_requirements
 
 from .api import FermaxApi
 from .const import (
+    CONF_ENABLE_LIVE_SNAPSHOT,
+    DEFAULT_ENABLE_LIVE_SNAPSHOT,
     DOMAIN,
     INTEGRATION_NAME,
     NOTIFICATION_PHOTO_ID_KEY,
     NOTIFICATION_ROOM_ID_KEY,
     NOTIFICATION_SOCKET_URL_KEY,
     NOTIFICATION_TYPE_CALL,
+    NOTIFICATION_TYPE_CALL_ENDED,
     NOTIFICATION_TYPE_KEY,
-    SIGNAL_CALL_INITIATED_WITH_IMAGE,
+    SIGNAL_CALL_IMAGE_DONE,
     SIGNAL_LISTENER_READY,
     SIGNAL_NOTIFICATION_RECEIVED,
 )
 from .push import FermaxPushListener
 
 _LOGGER = logging.getLogger(__name__)
-
-FRAME_BOUNDARY = "frame"
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -41,29 +39,16 @@ async def async_setup_entry(
 ) -> None:
     """Set up the FERMAX DuoxMe camera platform."""
     listener = hass.data[DOMAIN][entry.entry_id]
-    camera_entity = FermaxDoorbellCamera(listener, entry)
-    hass.http.register_view(FermaxDoorbellStreamView(camera_entity))
-    async_add_entities([camera_entity])
-
-class FermaxDoorbellStreamView(HomeAssistantView):
-    """View to stream MJPEG from the Fermax doorbell camera."""
-    url = f"/api/{DOMAIN}/stream/{{entity_id}}"
-    name = f"api:{DOMAIN}:stream"
-    requires_auth = False
-
-    def __init__(self, camera_entity: "FermaxDoorbellCamera"):
-        self.camera_entity = camera_entity
-
-    async def get(self, request: web.Request, entity_id: str) -> web.StreamResponse:
-        if entity_id != self.camera_entity.entity_id:
-            raise web.HTTPNotFound()
-        return await self.camera_entity.handle_async_mjpeg_stream(request)
+    # No custom HTTP view: Home Assistant's authenticated camera endpoints
+    # (camera_proxy / camera_proxy_stream) serve the image.
+    async_add_entities([FermaxDoorbellCamera(listener, entry)])
 
 class FermaxDoorbellCamera(Camera):
     """Representation of the FERMAX Doorbell camera."""
     _attr_has_entity_name = True
     _attr_name = "Doorbell"
-    _attr_supported_features = CameraEntityFeature.STREAM
+    # Still images only: CameraEntityFeature.STREAM is not set, because there
+    # is no video stream to offer.
     _attr_icon = "mdi:doorbell-video"
 
     def __init__(self, listener: FermaxPushListener, entry: ConfigEntry):
@@ -73,7 +58,6 @@ class FermaxDoorbellCamera(Camera):
         self.entry = entry
         self._api: Optional[FermaxApi] = None
         self._image: Optional[bytes] = None
-        self._webrtc_available: Optional[bool] = None
         self._attr_unique_id = f"{entry.entry_id}_camera"
         self._attr_device_info = {
             "identifiers": {(DOMAIN, entry.entry_id)},
@@ -99,68 +83,62 @@ class FermaxDoorbellCamera(Camera):
 
     @callback
     def _handle_notification(self, notification: dict) -> None:
-        """Handle an incoming notification."""
-        _LOGGER.debug("Camera received notification: %s", notification)
-        try:
-            notification_type = notification.get(NOTIFICATION_TYPE_KEY)
-            if notification_type == NOTIFICATION_TYPE_CALL:
-                self.hass.async_create_task(self._handle_incoming_call(notification))
-            else:
-                self.hass.async_create_task(self._delayed_fetch_latest_image())
-        except Exception:
-            _LOGGER.exception("Error handling notification in camera.")
+        """Capture the visitor on a call and fetch FERMAX's photo after it ends.
 
-    async def _handle_incoming_call(self, notification: dict):
-        """Fetch a live image via WebRTC and then trigger the ring sensor."""
-        _LOGGER.info(
-            "Incoming call detected. Attempting to capture live image via WebRTC."
-        )
-        
+        FERMAX only publishes a call's photo once the call has ended, so
+        fetching it at any other time (e.g. on CallAttend) would replace the
+        live image of the current visitor with the previous visitor's photo.
+        """
+        notification_type = notification.get(NOTIFICATION_TYPE_KEY)
+        if notification_type == NOTIFICATION_TYPE_CALL:
+            if self.entry.options.get(
+                CONF_ENABLE_LIVE_SNAPSHOT, DEFAULT_ENABLE_LIVE_SNAPSHOT
+            ):
+                self.hass.async_create_task(self._handle_incoming_call(notification))
+        elif notification_type == NOTIFICATION_TYPE_CALL_ENDED:
+            self.hass.async_create_task(self._delayed_fetch_latest_image())
+
+    async def _handle_incoming_call(self, notification: dict) -> None:
+        """Capture a live image of the visitor, then release the ring sensor."""
+        try:
+            image_bytes = await self._capture_live_image(notification)
+            if image_bytes:
+                self._image = image_bytes
+                self.async_write_ha_state()
+                _LOGGER.info("Live image captured.")
+            else:
+                _LOGGER.warning(
+                    "Failed to capture live image; keeping the previous image."
+                )
+        finally:
+            # The ring sensor waits for this so that notifications triggered by
+            # it can include the new image.
+            async_dispatcher_send(
+                self.hass, SIGNAL_CALL_IMAGE_DONE.format(entry_id=self.entry.entry_id)
+            )
+
+    async def _capture_live_image(self, notification: dict) -> Optional[bytes]:
+        """Join the call through go2rtc and return one JPEG frame."""
+        _LOGGER.info("Incoming call detected. Capturing live image via go2rtc.")
         room_id = notification.get(NOTIFICATION_ROOM_ID_KEY)
         socket_url = notification.get(NOTIFICATION_SOCKET_URL_KEY)
-        
-        await self._listener._ensure_valid_token()
+        try:
+            await self._listener._ensure_valid_token()
+        except Exception:  # noqa: BLE001 - reported, capture is skipped
+            _LOGGER.exception("Could not get a FERMAX token for live capture.")
+            return None
         auth_token = self._listener._oauth_token["access_token"]
         app_token = self._listener._device_id
 
         if not all([room_id, socket_url, auth_token, app_token]):
             _LOGGER.error("Missing required data for WebRTC call.")
-            return
+            return None
 
-        image_bytes = None
-        try:
-            if self._webrtc_available is not False:
-                if self._webrtc_available is None:
-                    await async_process_requirements(self.hass, DOMAIN, ["aiortc"])
-                from .webrtc import async_get_webrtc_frame
+        from .webrtc import async_get_go2rtc_frame
 
-                self._webrtc_available = True
-        except (HomeAssistantError, ImportError) as err:
-            self._webrtc_available = False
-            _LOGGER.warning(
-                "Live WebRTC frame capture is unavailable; falling back to latest snapshot: %s",
-                err,
-            )
-
-        if self._webrtc_available:
-            image_bytes = await async_get_webrtc_frame(
-                room_id, socket_url, auth_token, app_token
-            )
-        
-        if image_bytes:
-            self._image = image_bytes
-            self.async_write_ha_state()
-            _LOGGER.info("Live image captured. Firing call signal.")
-            # Now that the image is set, signal the binary_sensor to turn on.
-            async_dispatcher_send(self.hass, SIGNAL_CALL_INITIATED_WITH_IMAGE)
-        else:
-            if self._webrtc_available is not False:
-                _LOGGER.warning(
-                    "Failed to capture live image. Falling back to latest snapshot."
-                )
-            await self._fetch_latest_image()
-            # Still fire the signal so the user is notified of the call.
-            async_dispatcher_send(self.hass, SIGNAL_CALL_INITIATED_WITH_IMAGE)
+        return await async_get_go2rtc_frame(
+            self.hass, room_id, socket_url, auth_token, app_token
+        )
 
     async def _delayed_fetch_latest_image(self):
         """Wait a few seconds then fetch the latest image."""
@@ -194,28 +172,3 @@ class FermaxDoorbellCamera(Camera):
     async def async_camera_image(self, width: Optional[int] = None, height: Optional[int] = None) -> Optional[bytes]:
         """Return the current image."""
         return self._image
-
-    async def stream_source(self) -> str | None:
-        """Return the source of the stream."""
-        if not self.entity_id: return None
-        base_url = get_url(self.hass, allow_internal=True)
-        return f"{base_url}/api/{DOMAIN}/stream/{self.entity_id}"
-
-    async def handle_async_mjpeg_stream(self, request: web.Request) -> web.StreamResponse:
-        """Generate an MJPEG stream."""
-        response = web.StreamResponse(status=200, reason="OK", headers={"Content-Type": f"multipart/x-mixed-replace; boundary={FRAME_BOUNDARY}"})
-        await response.prepare(request)
-        try:
-            while True:
-                image = await self.async_camera_image()
-                if not image:
-                    await asyncio.sleep(1)
-                    continue
-                await response.write((f"--{FRAME_BOUNDARY}\r\n" f"Content-Type: image/jpeg\r\n" f"Content-Length: {len(image)}\r\n\r\n").encode() + image + b"\r\n")
-                await asyncio.sleep(1)
-        except (asyncio.CancelledError, ConnectionResetError):
-            _LOGGER.debug("MJPEG stream disconnected.")
-        except Exception:
-            _LOGGER.exception("Error in MJPEG stream.")
-        finally:
-            return response
