@@ -136,7 +136,5 @@ class FermaxApi:
                 return await image_response.read()
 
         except Exception as e:
-            # FIX (8): photo_id was missing from the arguments, so the log call
-            # itself failed and the real error was lost.
             _LOGGER.error("Failed to get photo for id %s: %s", photo_id, e)
             return None

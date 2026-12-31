@@ -1,3 +1,5 @@
 aiohttp
 python-socketio>=5.11.0,<6
+rustPlusPushReceiver==0.6.1
+betterproto==2.0.0b7
 voluptuous

@@ -229,7 +229,6 @@ class CredentialFlowTests(IntegrationTestCase):
         handler.async_show_form = Mock(side_effect=lambda **kwargs: kwargs)
         self.entry.options = {
             "enable_push_notifications": False,
-            "live_snapshot_backend": "invalid-backend",
             "unlock_duration": 99,
         }
         result = await handler.async_step_init()
@@ -239,11 +238,13 @@ class CredentialFlowTests(IntegrationTestCase):
             schema({}),
             {
                 "enable_push_notifications": False,
-                "enable_live_snapshot": False,
-                "live_snapshot_backend": "go2rtc",
+                "enable_live_snapshot": True,
                 "unlock_duration": 2,
             },
         )
+        self.entry.options = {"enable_live_snapshot": False}
+        saved = (await handler.async_step_init())["data_schema"]({})
+        self.assertFalse(saved["enable_live_snapshot"])
         for duration in (1, 30):
             self.assertEqual(schema({"unlock_duration": duration})["unlock_duration"], duration)
         for duration in (0, 31):

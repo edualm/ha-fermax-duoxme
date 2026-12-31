@@ -7,15 +7,15 @@ This is a custom integration for Home Assistant that connects to the FERMAX Duox
 
 ## Features
 
-* **Camera:** Displays the latest photo retrieved from FERMAX (recommended), or an optional live WebRTC snapshot taken during an incoming call.
-* **Ring Sensor:** Turns on immediately when an incoming-call notification arrives, without waiting for image capture, and off when the call is answered or ends.
+* **Camera:** Shows a live snapshot of the visitor, captured through go2rtc when the doorbell rings, and the photo stored by FERMAX once the call has ended.
+* **Ring Sensor:** Turns on when the doorbell rings, as soon as the live snapshot is ready (at most 10 seconds later), so notifications can include the visitor's image. Turns off when the call is answered or ends, or after 2 minutes.
 * **Call Events:** Home Assistant events for call start, answer, and end, for automation triggers.
 * **Last Call Sensor:** The latest call time, door/device details, and FERMAX photo ID; the image itself remains available on the camera entity.
 * **Push Connection Sensor:** A binary sensor reporting FCM connectivity. Disconnects are reported only after 30 seconds; reconnections before that deadline do not create disconnected states in its history.
 * **Door Lock:** A lock entity that allows you to open your door with a single tap.
 * **Push-Based:** Uses real-time push notifications from FERMAX servers for instant updates, avoiding inefficient polling.
 
-**Recommended configuration:** Keep doorbell notifications enabled and live WebRTC capture **disabled**. The camera will use the latest photo stored by FERMAX without joining the call or requiring go2rtc, aiortc or Pillow for image capture. Call events, sensors and locks still work. The FERMAX photo is not guaranteed to be a new image of the current call; it may belong to a previous call. Live WebRTC capture remains an optional advanced feature, not the recommended operating mode.
+**Why live capture:** FERMAX only makes a call's photo available after the call has ended. While the doorbell is ringing, the latest FERMAX photo is always the previous visitor's, so live capture (enabled by default) is the only way to show who is at the door right now. It requires Home Assistant's go2rtc.
 
 ### Capabilities and Reliability
 
@@ -25,18 +25,18 @@ This is a custom integration for Home Assistant that connects to the FERMAX Duox
 | Last-call information | New timestamp sensor with device and photo metadata when available. |
 | Push diagnostics | Connectivity sensor ignores disconnects shorter than 30 seconds and reports reconnections immediately. This only filters sensor state/history; socket recovery and diagnostic logs are unchanged. |
 | Unlock state | Configurable 1–30 second unlocked indication; existing installations keep 2 seconds. This does not change the physical door-release pulse. |
-| Image capture | Live snapshot is optional and disabled by default. Choose go2rtc or aiortc; failed live capture falls back to the FERMAX photo API. |
+| Image capture | Live snapshot through go2rtc on each ring, enabled by default. The FERMAX photo is fetched only at startup and after a call ends, so it never replaces the live image of the current visitor. |
 | Camera access | Uses Home Assistant's camera endpoints. There is no separate unauthenticated custom MJPEG endpoint, and native live video streaming is not advertised. |
-| Push recovery | Reconnects with exponential back-off from 5 seconds to 5 minutes, stops the listener on unload, and correctly unloads platforms when switching to lock-only mode. |
+| Push recovery | Detects connections closed by Google instead of spinning on empty reads (#7), reconnects with exponential back-off from 5 seconds to 5 minutes, stops the listener on unload, and correctly unloads platforms when switching to lock-only mode. |
 | Authentication | Refreshes access tokens with a 60-second margin, serializes concurrent refreshes, and supports password re-authentication and manual username/password reconfiguration. |
 | Setup failures | Transient connection failures are retried. Rejected credentials and FCM registration errors are surfaced rather than leaving setup waiting indefinitely. |
 | API compatibility | Uses Pairings v4 and FCM registration v2, including Firebase Installation IDs for registration/removal and Android app metadata. |
-| Notification handling | Suppresses recently processed duplicate notifications using a bounded, persisted history of 100 IDs. Unrelated notifications do not clear the ring sensor. |
+| Notification handling | Suppresses recently processed duplicate notifications using a bounded, persisted history of 100 IDs. Unrelated notifications do not clear the ring sensor; a 2-minute timeout clears it if the end of the call is missed. |
 | Diagnostics and language | Integration logs avoid full push payloads and pairing data. Option and re-authentication translations are provided in English, Spanish, and Catalan. |
 
 ### Image Storage and Video Limitations
 
-The camera stores only its latest successfully retrieved image in memory. A new successful image replaces it; a failed fetch leaves the previous image intact. The image is not saved by this integration to disk and is lost when the camera entity is recreated or Home Assistant restarts. On setup, the integration attempts to retrieve the latest FERMAX photo again.
+The camera stores only its latest successfully retrieved image in memory. A new successful image replaces it; a failed fetch leaves the previous image intact. The image is not saved by this integration to disk and is lost when the camera entity is recreated or Home Assistant restarts. On setup, and 5 seconds after each call ends, the integration retrieves the latest FERMAX photo.
 
 WebRTC capture receives the call video only long enough to extract one JPEG frame, then disconnects. **There is currently no video recording option, MP4 file, video history, retention policy, or native live-video stream.**
 
@@ -79,9 +79,9 @@ Existing credentials continue to be loaded. Older FCM credentials without a Fire
 
 ### Home Assistant Compatibility
 
-The declared minimum remains **Home Assistant 2025.6.0**. Optional go2rtc capture supports both the URL-only connection data used by that version and the newer URL/session object format. The legacy format uses Home Assistant's shared HTTP session; the newer format retains the session supplied by go2rtc, including its authentication.
+The declared minimum remains **Home Assistant 2025.6.0**. go2rtc capture supports both the URL-only connection data used by that version and the newer URL/session object format. The legacy format uses Home Assistant's shared HTTP session; the newer format retains the session supplied by go2rtc, including its authentication.
 
-Unit tests cover capture and cleanup with both formats. This is not end-to-end certification of every Home Assistant/go2rtc version, and go2rtc must still be available when that optional capture method is selected.
+Unit tests cover capture and cleanup with both formats. This is not end-to-end certification of every Home Assistant/go2rtc version, and go2rtc must be available for live capture.
 
 ## Configuration
 
@@ -131,13 +131,10 @@ After setting up the integration, you can change its behavior by going to the in
 * **Enable Doorbell Notifications**:
     * **Enabled (Default):** This is the full-featured mode. The integration listens for FERMAX notifications, fires call events, and creates the camera, ring, last-call, push-connection, and door-lock entities. Live snapshots require the separate option below.
     * **Disabled:** This is a "lock-only" mode. The integration will not listen for push notifications. The camera, ring, last-call, and push-connection entities will not be created, and call events will not be emitted. This is useful if you only want the ability to open the door without running a push listener.
-* **Capture live image from the call video (WebRTC, optional advanced mode)**:
-    * **Enabled:** On an incoming call, the integration joins the call via WebRTC to grab a live frame for the camera entity, using the method below.
-    * **Disabled (Default, Recommended):** The integration skips WebRTC entirely and uses the latest photo stored by FERMAX. `aiortc` is never installed or imported. This avoids live media negotiation and does not require go2rtc. The photo may belong to a previous call if FERMAX has not provided a newer one.
-* **Live image capture method** (only used when live capture is enabled):
-    * **go2rtc (Default backend for optional live capture):** The go2rtc server bundled with Home Assistant receives the call video and produces the snapshot. No extra Python packages are installed. It requires go2rtc to be running in Home Assistant (`default_config:` or a `go2rtc:` entry in `configuration.yaml`). A temporary stream uses go2rtc's FFmpeg source to convert the received video to JPEG and is removed after capture.
-    * **aiortc:** An in-process Python WebRTC peer (`aiortc`, installed on first use) receives the video and decodes the first frame.
-    * If the selected method fails, the integration falls back to the latest photo stored by FERMAX.
+* **Capture a live image of the visitor when the doorbell rings (go2rtc)**:
+    * **Enabled (Default):** On an incoming call, the integration briefly joins the call and the go2rtc server bundled with Home Assistant grabs one frame for the camera entity. No extra Python packages are installed. It requires go2rtc to be running in Home Assistant (`default_config:` or a `go2rtc:` entry in `configuration.yaml`). A temporary stream uses go2rtc's FFmpeg source to convert the received video to JPEG and is removed after capture. The ring sensor turns on once the capture succeeds or fails, or after 10 seconds at most.
+    * **Disabled:** The integration does not join the call. The camera keeps showing the last image until the call ends and FERMAX provides its photo, so while it rings it shows the previous visitor. The ring sensor turns on immediately.
+    * If the capture fails, the camera keeps its previous image; FERMAX's photo of the call is fetched after the call ends.
 * **Door unlock duration:** Choose how long the lock reports as unlocked before returning to locked (1–30 seconds). Existing installations retain the previous 2-second behavior. This is a Home Assistant state timer, not a command to change the physical opening duration or to lock the door again.
 
 ## Usage
@@ -147,7 +144,7 @@ Once configured, the integration will create the following entities:
 The entity IDs below are examples; Home Assistant may use different IDs depending on names and existing registry entries.
 
 * **`camera.fermax_duoxme_doorbell`**: Displays the latest successful still image. It does not expose a native live-video stream or save recordings.
-* **`binary_sensor.fermax_duoxme_ring`**: Turns `on` on `Call` and `off` on `CallAttend` or `CallEnd`. Informational notifications do not change it.
+* **`binary_sensor.fermax_duoxme_ring`**: Turns `on` after a `Call` once the live snapshot has been captured (or has failed, or after 10 seconds at most), so the camera already shows the visitor. It does not turn on if `CallAttend` or `CallEnd` arrives first. It turns `off` on `CallAttend` or `CallEnd`, or after 2 minutes if those are missed. Informational notifications do not change it. Use the `fermax_duoxme_call` event when an automation needs to react instantly.
 * **`binary_sensor.fermax_duoxme_push_connection`**: Turns `on` while the FCM socket is connected. This does not prove that FERMAX can deliver a call or that image capture is working.
 * **`sensor.fermax_duoxme_last_call`**: Timestamp of the latest call. Its attributes include `device_id`, `device_name`, and `photo_id` when available. View the actual photo on the camera entity.
 * **Door locks**, for example **`lock.fermax_duoxme_door`**: One entity is created for each visible access door returned by FERMAX. Call `lock.unlock` to open it. Its state returns to "Locked" after the configured interval (2 seconds by default); this is not physical lock feedback. Sending a lock command is not supported.
@@ -181,7 +178,7 @@ automation:
         data:
           message: "A FERMAX call has started."
 
-  - alias: "Notify when doorbell rings"
+  - alias: "Notify when doorbell rings, with the visitor's picture"
     trigger:
       - platform: state
         entity_id: binary_sensor.fermax_duoxme_ring
@@ -190,6 +187,8 @@ automation:
       - service: notify.mobile_app_your_phone
         data:
           message: "Someone is at the door!"
+          data:
+            image: /api/camera_proxy/camera.fermax_duoxme_doorbell
 ```
 
 ### HomeKit Compatibility
@@ -201,8 +200,8 @@ The integration exposes a still-image camera, not a native video stream. Live Ho
 * **PERMISSION_DENIED Error During Setup**: This error means your FCM API Key is incorrect or lacks the necessary permissions. In your Google Cloud project, ensure the key has the firebaseinstallations.installations.create permission enabled.
 * **No Notifications**: If the integration sets up but you don't receive any updates, double-check all your FCM credentials. Also, check the Home Assistant logs for any errors from the custom_components.fermax_duoxme.push component.
 * **Camera Feed is Blank**: This can happen if the integration fails to fetch the initial image. Try restarting Home Assistant. If the problem persists, check the logs for errors related to the FERMAX API.
-* **Live WebRTC Snapshot is Unavailable**: Check that live capture is enabled and review the selected method. go2rtc requires Home Assistant's go2rtc integration; aiortc and Pillow are installed on first use only for the aiortc method. Either method can fail independently of push notifications. The camera then attempts to retrieve the latest FERMAX photo.
-* **Photo API Returns HTTP 404**: That particular photo could not be retrieved at that moment. This alone does not establish whether the image is delayed, unavailable, or removed. Photo refreshes can also occur after call notifications, independently of live capture. A failed refresh does not erase an image already captured successfully.
+* **Live Snapshot is Unavailable**: Check that live capture is enabled and that Home Assistant's go2rtc integration is running. Capture can fail independently of push notifications; the camera then keeps its previous image until the call ends and the FERMAX photo is fetched.
+* **Photo API Returns HTTP 404**: That particular photo could not be retrieved at that moment. This alone does not establish whether the image is delayed, unavailable, or removed. Photo refreshes happen at startup and after a call ends, independently of live capture. A failed refresh does not erase an image already captured successfully.
 * **go2rtc Reports `Incoming unhandled RTP ssrc(1234)`**: This message can appear even when a later log confirms successful frame capture. It is not by itself proof that image capture failed. If you choose to filter it, use a message-specific Home Assistant logger filter instead of disabling all go2rtc errors.
 * **FCM Registration Returns HTTP 400 or 409**: These are reported as setup errors with selected, redacted server details when available, without an endless automatic setup retry loop. Review those details and the FCM configuration before retrying. Do not assume every HTTP 400 means a session limit.
 * **OAuth Returns HTTP 400**: Check the FERMAX login and the OAuth client ID/secret. This is a different request from FCM registration; the HTTP status alone does not identify the cause.
@@ -237,9 +236,9 @@ python -m pip install -r requirements_test.txt
 python -m unittest discover -s tests -v
 ```
 
-The unit tests cover configuration and credential changes, HTTP requests, OAuth renewal, FCM registration and notification handling, reconnection and shutdown, entity states, snapshot fallback, and WebRTC signalling and cleanup for both backends.
+The unit tests cover configuration and credential changes, HTTP requests, OAuth renewal, FCM registration and notification handling, reconnection and shutdown, entity states, snapshot fallback, and go2rtc signalling and cleanup, and the FCM receiver reconnecting after Google closes the connection.
 
-Home Assistant APIs, Google/FERMAX services, sockets, timers and media peers are mocked. The tests do not require a Home Assistant installation, real credentials, go2rtc or aiortc, and do not install optional media packages. They do not replace testing inside Home Assistant or verifying real notifications and image capture with a FERMAX device.
+Home Assistant APIs, Google/FERMAX services, sockets, timers and media peers are mocked. The FCM hang-up regression test runs the real `push_receiver` library against a local socket. The tests do not require a Home Assistant installation, real credentials or go2rtc. They do not replace testing inside Home Assistant or verifying real notifications and image capture with a FERMAX device.
 
 ## License
 

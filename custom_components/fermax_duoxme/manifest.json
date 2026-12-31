@@ -8,7 +8,7 @@
   "documentation": "https://github.com/edualm/ha-fermax-duoxme",
   "iot_class": "cloud_push",
   "issue_tracker": "https://github.com/edualm/ha-fermax-duoxme/issues",
-  "loggers": ["push_receiver", "socketio", "engineio", "aiortc", "aioice"],
+  "loggers": ["push_receiver", "socketio", "engineio"],
   "requirements": [
     "python-socketio>=5.11.0,<6",
     "rustPlusPushReceiver==0.6.1",

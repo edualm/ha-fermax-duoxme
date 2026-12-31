@@ -32,11 +32,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     enable_push = entry.options.get(CONF_ENABLE_PUSH_NOTIFICATIONS, True)
 
-    # FIX (6): errors while connecting are mapped to Home Assistant's setup
-    # exceptions. Network problems -> ConfigEntryNotReady (HA retries setup
-    # automatically). Rejected credentials -> ConfigEntryAuthFailed (HA shows
-    # a "re-authenticate" notification). Before, any error made setup fail
-    # for good until a manual reload.
+    # Errors while connecting are mapped to Home Assistant's setup exceptions:
+    # network problems -> ConfigEntryNotReady (HA retries setup automatically),
+    # rejected credentials -> ConfigEntryAuthFailed (HA shows a
+    # "re-authenticate" notification).
     try:
         if enable_push:
             _LOGGER.info("Push notifications enabled. Setting up all platforms.")
@@ -58,7 +57,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if enable_push:
         listener.start()
 
-    # FIX (3): remember which platforms were really loaded; unload uses this.
+    # Remember which platforms were really loaded; unload uses this.
     listener.loaded_platforms = list(PLATFORMS) if enable_push else ["lock"]
     hass.data[DOMAIN][entry.entry_id] = listener
     await hass.config_entries.async_forward_entry_setups(entry, listener.loaded_platforms)
@@ -74,10 +73,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     listener: FermaxPushListener = hass.data[DOMAIN][entry.entry_id]
 
-    # FIX (3): before, the platforms to unload were taken from the options. When
-    # an option change triggers this reload the options are already the NEW
-    # ones, so switching notifications off left the camera and ring sensor
-    # loaded (and switching them on tried to unload platforms never loaded).
+    # Unload the platforms that were loaded, not the ones the options ask for:
+    # when an option change triggers this reload the options are already the
+    # new ones.
     unload_ok = await hass.config_entries.async_unload_platforms(
         entry, listener.loaded_platforms
     )

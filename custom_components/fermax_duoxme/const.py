@@ -27,15 +27,13 @@ CONF_FCM_ANDROID_PACKAGE_NAME: Final = "fcm_android_package_name"
 # Options
 CONF_ENABLE_PUSH_NOTIFICATIONS: Final = "enable_push_notifications"
 CONF_ENABLE_LIVE_SNAPSHOT: Final = "enable_live_snapshot"
-CONF_LIVE_SNAPSHOT_BACKEND: Final = "live_snapshot_backend"
 CONF_UNLOCK_DURATION: Final = "unlock_duration"
 DEFAULT_UNLOCK_DURATION: Final = 2
 MIN_UNLOCK_DURATION: Final = 1
 MAX_UNLOCK_DURATION: Final = 30
-LIVE_SNAPSHOT_BACKEND_GO2RTC: Final = "go2rtc"
-LIVE_SNAPSHOT_BACKEND_AIORTC: Final = "aiortc"
-LIVE_SNAPSHOT_BACKENDS: Final = [LIVE_SNAPSHOT_BACKEND_GO2RTC, LIVE_SNAPSHOT_BACKEND_AIORTC]
-DEFAULT_LIVE_SNAPSHOT_BACKEND: Final = LIVE_SNAPSHOT_BACKEND_GO2RTC
+# FERMAX only publishes a call's photo after the call has ended, so live
+# capture is the only way to show the current visitor while it rings.
+DEFAULT_ENABLE_LIVE_SNAPSHOT: Final = True
 
 # Internal Token Storage
 CONF_ACCESS_TOKEN: Final = "access_token"
@@ -61,6 +59,9 @@ API_ACK_URL: Final = f"{FERMAX_BASE_URL}/callmanager/api/v1/message/ack"
 SIGNAL_NOTIFICATION_RECEIVED: Final = f"{DOMAIN}_notification_received"
 SIGNAL_LISTENER_READY: Final = f"{DOMAIN}_listener_ready"
 SIGNAL_PUSH_CONNECTION_CHANGED: Final = f"{DOMAIN}_push_connection_changed"
+# Sent by the camera when live capture for an incoming call has finished
+# (successfully or not). Formatted with the config entry ID.
+SIGNAL_CALL_IMAGE_DONE: Final = f"{DOMAIN}_call_image_done_{{entry_id}}"
 
 # --- Notification Constants ---
 EVENT_CALL: Final = f"{DOMAIN}_call"

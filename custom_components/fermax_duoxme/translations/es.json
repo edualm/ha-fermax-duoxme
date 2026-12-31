@@ -56,19 +56,10 @@
         "title": "Opciones de FERMAX DuoxMe",
         "data": {
           "enable_push_notifications": "Habilitar notificaciones del timbre",
-          "enable_live_snapshot": "Captura WebRTC en vivo (opcional; se recomienda desactivarla)",
-          "live_snapshot_backend": "Método de captura de imagen en vivo",
+          "enable_live_snapshot": "Capturar una imagen en vivo del visitante cuando suena el timbre (go2rtc)",
           "unlock_duration": "Duración de apertura de la puerta (segundos)"
         },
-        "description": "Recomendado: deja desactivada la captura WebRTC en vivo y utiliza la última foto guardada por FERMAX. No se entra en la llamada ni se instalan paquetes multimedia opcionales; la foto puede pertenecer a una llamada anterior. Activa las notificaciones del timbre para recibir eventos de llamada; si las desactivas, solo quedan las cerraduras. Si activas la captura en vivo opcional, elige go2rtc o aiortc; si falla, se utiliza la foto de FERMAX. La duración de apertura solo controla la indicación de desbloqueo en Home Assistant (de 1 a 30 segundos, 2 por defecto), no el pulso físico de apertura."
-      }
-    }
-  },
-  "selector": {
-    "live_snapshot_backend": {
-      "options": {
-        "go2rtc": "go2rtc (incluido en Home Assistant)",
-        "aiortc": "aiortc (librería Python, se instala al usarla)"
+        "description": "Activa las notificaciones del timbre para recibir eventos de llamada y las entidades de cámara, timbre y conexión push; si las desactivas, solo quedan las cerraduras. La captura en vivo entra brevemente en la llamada mediante go2rtc de Home Assistant para obtener un fotograma del visitante; FERMAX solo ofrece la foto de una llamada cuando esta ha terminado, así que sin ella la cámara muestra al visitante anterior mientras suena. El sensor de timbre se activa cuando la imagen está lista (como máximo 10 segundos después del timbre). La foto de FERMAX se descarga al arrancar y al terminar cada llamada. La duración de apertura solo controla la indicación de desbloqueo en Home Assistant (de 1 a 30 segundos, 2 por defecto), no el pulso físico de apertura."
       }
     }
   }

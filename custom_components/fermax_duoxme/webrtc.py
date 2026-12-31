@@ -1,19 +1,15 @@
 """WebRTC logic for capturing a frame from a Fermax call.
 
 FERMAX calls are served by a mediasoup SFU with a custom socket.io signalling
-protocol. The signalling is shared; the media side has two backends:
-
-* aiortc: an in-process Python WebRTC peer decodes the first video frame.
-* go2rtc: the go2rtc server bundled with Home Assistant receives the media
-  (WHIP-style ingest on ``/api/webrtc?dst=``) and produces the JPEG through
-  ``/api/frame.jpeg``. No extra Python packages are needed.
+protocol. The go2rtc server bundled with Home Assistant receives the media
+(WHIP-style ingest on ``/api/webrtc?dst=``) and produces the JPEG through
+``/api/frame.jpeg``. No extra Python packages are needed.
 """
 from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
-from io import BytesIO
 import logging
 import re
 from secrets import token_hex
@@ -91,7 +87,7 @@ RTP_CAPABILITIES = {
 
 
 # --------------------------------------------------------------------------
-# Shared FERMAX signalling
+# FERMAX signalling
 # --------------------------------------------------------------------------
 
 
@@ -221,122 +217,7 @@ def _build_sdp_video_only(
 
 
 # --------------------------------------------------------------------------
-# aiortc backend
-# --------------------------------------------------------------------------
-
-
-async def async_get_aiortc_frame(
-    room_id: str, socket_url: str, auth_token: str, app_token: str
-) -> Optional[bytes]:
-    """Capture a single frame using an in-process aiortc peer."""
-    from aiortc import RTCPeerConnection, RTCSessionDescription  # noqa: PLC0415
-
-    pc = RTCPeerConnection()
-    frame_captured_event = asyncio.Event()
-    call_failed_event = asyncio.Event()
-    captured_frame_bytes: Optional[bytes] = None
-    # Every task we create is tracked here and cancelled/awaited before the
-    # peer connection is closed, so nothing is left pending.
-    tasks: list[asyncio.Task] = []
-
-    async def _capture_frame(track) -> None:
-        nonlocal captured_frame_bytes
-        try:
-            frame = await track.recv()
-            img = frame.to_image()
-
-            with BytesIO() as output:
-                img.save(output, format="JPEG")
-                captured_frame_bytes = output.getvalue()
-
-            _LOGGER.info("Successfully captured video frame from WebRTC stream (aiortc).")
-            frame_captured_event.set()
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:  # e.g. MediaStreamError when the track ends
-            _LOGGER.warning("Error capturing frame: %r", e)
-            call_failed_event.set()
-
-    # Synchronous handlers: pyee wraps coroutine handlers in tasks it does not
-    # own, which leaked ("Task was destroyed but it is pending") when the
-    # connection was closed while track.recv() was still waiting.
-    @pc.on("track")
-    def on_track(track):
-        if track.kind == "video" and not any(
-            t.get_name() == "fermax_capture_frame" for t in tasks
-        ):
-            tasks.append(
-                asyncio.create_task(_capture_frame(track), name="fermax_capture_frame")
-            )
-
-    @pc.on("connectionstatechange")
-    def on_connectionstatechange():
-        _LOGGER.debug("WebRTC connection state: %s", pc.connectionState)
-        if pc.connectionState == "failed":
-            _LOGGER.warning("WebRTC connection failed.")
-            call_failed_event.set()
-
-    try:
-        async with _fermax_call(room_id, socket_url, auth_token, app_token) as (
-            sio,
-            server_info,
-            call_ended,
-        ):
-            try:
-                transport, consumer = await _consume_video(sio, server_info)
-                sdp = _build_sdp_video_only(transport, consumer, direction="sendrecv")
-
-                await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type="offer"))
-                await pc.setLocalDescription(await pc.createAnswer())
-
-                dtls_transport = pc.getTransceivers()[0].receiver.transport
-                dtls_parameters = {
-                    "role": "client",
-                    "fingerprints": [
-                        {"algorithm": fp.algorithm, "value": fp.value}
-                        for fp in dtls_transport.getLocalParameters().fingerprints
-                    ],
-                }
-                await _connect_and_resume(sio, transport, consumer, dtls_parameters)
-
-                waiters = [
-                    asyncio.create_task(frame_captured_event.wait()),
-                    asyncio.create_task(call_failed_event.wait()),
-                    asyncio.create_task(call_ended.wait()),
-                ]
-                tasks.extend(waiters)
-
-                done, _ = await asyncio.wait(
-                    waiters, return_when=asyncio.FIRST_COMPLETED, timeout=FRAME_TIMEOUT
-                )
-                if not done:
-                    _LOGGER.warning(
-                        "Timed out waiting for a video frame (connection state: %s).",
-                        pc.connectionState,
-                    )
-                elif captured_frame_bytes is None:
-                    _LOGGER.warning(
-                        "Call ended or failed before a video frame was received "
-                        "(connection state: %s).",
-                        pc.connectionState,
-                    )
-                return captured_frame_bytes
-            finally:
-                for task in tasks:
-                    task.cancel()
-                if tasks:
-                    await asyncio.gather(*tasks, return_exceptions=True)
-
-    except Exception as e:
-        _LOGGER.error("Error during WebRTC frame capture process (aiortc): %r", e)
-        return None
-    finally:
-        if pc.connectionState != "closed":
-            await pc.close()
-
-
-# --------------------------------------------------------------------------
-# go2rtc backend
+# go2rtc capture
 # --------------------------------------------------------------------------
 
 _FINGERPRINT_RE = re.compile(r"^a=fingerprint:(\S+) (\S+)\s*$", re.MULTILINE)

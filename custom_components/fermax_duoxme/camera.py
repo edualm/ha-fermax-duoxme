@@ -6,24 +6,25 @@ from typing import Optional
 from homeassistant.components.camera import Camera
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.dispatcher import (
+    async_dispatcher_connect,
+    async_dispatcher_send,
+)
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.requirements import async_process_requirements
 
 from .api import FermaxApi
 from .const import (
     CONF_ENABLE_LIVE_SNAPSHOT,
-    CONF_LIVE_SNAPSHOT_BACKEND,
-    DEFAULT_LIVE_SNAPSHOT_BACKEND,
+    DEFAULT_ENABLE_LIVE_SNAPSHOT,
     DOMAIN,
-    LIVE_SNAPSHOT_BACKEND_AIORTC,
     INTEGRATION_NAME,
     NOTIFICATION_PHOTO_ID_KEY,
     NOTIFICATION_ROOM_ID_KEY,
     NOTIFICATION_SOCKET_URL_KEY,
     NOTIFICATION_TYPE_CALL,
+    NOTIFICATION_TYPE_CALL_ENDED,
     NOTIFICATION_TYPE_KEY,
+    SIGNAL_CALL_IMAGE_DONE,
     SIGNAL_LISTENER_READY,
     SIGNAL_NOTIFICATION_RECEIVED,
 )
@@ -38,20 +39,16 @@ async def async_setup_entry(
 ) -> None:
     """Set up the FERMAX DuoxMe camera platform."""
     listener = hass.data[DOMAIN][entry.entry_id]
-    # FIX (security): the custom MJPEG view registered here had
-    # requires_auth = False, so anyone reaching Home Assistant could see the
-    # doorbell image without logging in. It has been removed; Home Assistant's
-    # own authenticated camera endpoints (camera_proxy / camera_proxy_stream)
-    # already serve the image and an MJPEG stream built from it.
+    # No custom HTTP view: Home Assistant's authenticated camera endpoints
+    # (camera_proxy / camera_proxy_stream) serve the image.
     async_add_entities([FermaxDoorbellCamera(listener, entry)])
 
 class FermaxDoorbellCamera(Camera):
     """Representation of the FERMAX Doorbell camera."""
     _attr_has_entity_name = True
     _attr_name = "Doorbell"
-    # FIX (stream): CameraEntityFeature.STREAM removed. The "stream" was only
-    # the last still image repeated over MJPEG, yet HA (and go2rtc) tried to
-    # play it as a video stream. Without it HA shows the still image.
+    # Still images only: CameraEntityFeature.STREAM is not set, because there
+    # is no video stream to offer.
     _attr_icon = "mdi:doorbell-video"
 
     def __init__(self, listener: FermaxPushListener, entry: ConfigEntry):
@@ -61,7 +58,6 @@ class FermaxDoorbellCamera(Camera):
         self.entry = entry
         self._api: Optional[FermaxApi] = None
         self._image: Optional[bytes] = None
-        self._webrtc_available: Optional[bool] = None
         self._attr_unique_id = f"{entry.entry_id}_camera"
         self._attr_device_info = {
             "identifiers": {(DOMAIN, entry.entry_id)},
@@ -87,91 +83,62 @@ class FermaxDoorbellCamera(Camera):
 
     @callback
     def _handle_notification(self, notification: dict) -> None:
-        """Handle an incoming notification."""
-        try:
-            notification_type = notification.get(NOTIFICATION_TYPE_KEY)
-            if notification_type == NOTIFICATION_TYPE_CALL:
+        """Capture the visitor on a call and fetch FERMAX's photo after it ends.
+
+        FERMAX only publishes a call's photo once the call has ended, so
+        fetching it at any other time (e.g. on CallAttend) would replace the
+        live image of the current visitor with the previous visitor's photo.
+        """
+        notification_type = notification.get(NOTIFICATION_TYPE_KEY)
+        if notification_type == NOTIFICATION_TYPE_CALL:
+            if self.entry.options.get(
+                CONF_ENABLE_LIVE_SNAPSHOT, DEFAULT_ENABLE_LIVE_SNAPSHOT
+            ):
                 self.hass.async_create_task(self._handle_incoming_call(notification))
+        elif notification_type == NOTIFICATION_TYPE_CALL_ENDED:
+            self.hass.async_create_task(self._delayed_fetch_latest_image())
+
+    async def _handle_incoming_call(self, notification: dict) -> None:
+        """Capture a live image of the visitor, then release the ring sensor."""
+        try:
+            image_bytes = await self._capture_live_image(notification)
+            if image_bytes:
+                self._image = image_bytes
+                self.async_write_ha_state()
+                _LOGGER.info("Live image captured.")
             else:
-                self.hass.async_create_task(self._delayed_fetch_latest_image())
-        except Exception:
-            _LOGGER.exception("Error handling notification in camera.")
-
-    async def _handle_incoming_call(self, notification: dict):
-        """Fetch a live image for an incoming call (the ring sensor is already on)."""
-        if not self.entry.options.get(CONF_ENABLE_LIVE_SNAPSHOT, False):
-            _LOGGER.info(
-                "Incoming call detected. Live capture disabled; using latest snapshot."
+                _LOGGER.warning(
+                    "Failed to capture live image; keeping the previous image."
+                )
+        finally:
+            # The ring sensor waits for this so that notifications triggered by
+            # it can include the new image.
+            async_dispatcher_send(
+                self.hass, SIGNAL_CALL_IMAGE_DONE.format(entry_id=self.entry.entry_id)
             )
-            await self._fetch_latest_image()
-            return
 
-        backend = self.entry.options.get(
-            CONF_LIVE_SNAPSHOT_BACKEND, DEFAULT_LIVE_SNAPSHOT_BACKEND
-        )
-        _LOGGER.info(
-            "Incoming call detected. Attempting to capture live image via WebRTC (%s).",
-            backend,
-        )
-
+    async def _capture_live_image(self, notification: dict) -> Optional[bytes]:
+        """Join the call through go2rtc and return one JPEG frame."""
+        _LOGGER.info("Incoming call detected. Capturing live image via go2rtc.")
         room_id = notification.get(NOTIFICATION_ROOM_ID_KEY)
         socket_url = notification.get(NOTIFICATION_SOCKET_URL_KEY)
-
-        await self._listener._ensure_valid_token()
+        try:
+            await self._listener._ensure_valid_token()
+        except Exception:  # noqa: BLE001 - reported, capture is skipped
+            _LOGGER.exception("Could not get a FERMAX token for live capture.")
+            return None
         auth_token = self._listener._oauth_token["access_token"]
         app_token = self._listener._device_id
 
-        image_bytes = None
         if not all([room_id, socket_url, auth_token, app_token]):
             _LOGGER.error("Missing required data for WebRTC call.")
-        elif backend == LIVE_SNAPSHOT_BACKEND_AIORTC:
-            image_bytes = await self._capture_with_aiortc(
-                room_id, socket_url, auth_token, app_token
-            )
-        else:
-            from .webrtc import async_get_go2rtc_frame
-
-            image_bytes = await async_get_go2rtc_frame(
-                self.hass, room_id, socket_url, auth_token, app_token
-            )
-
-        if image_bytes:
-            self._image = image_bytes
-            self.async_write_ha_state()
-            _LOGGER.info("Live image captured.")
-        else:
-            _LOGGER.warning(
-                "Failed to capture live image (%s). Falling back to latest snapshot.",
-                backend,
-            )
-            await self._fetch_latest_image()
-        # FIX (ring sensor): no signal is sent from here any more; the ring
-        # sensor turns on as soon as the call notification arrives, before
-        # this capture starts.
-
-    async def _capture_with_aiortc(
-        self, room_id: str, socket_url: str, auth_token: str, app_token: str
-    ) -> Optional[bytes]:
-        """Capture a frame with aiortc, installing it on first use."""
-        if self._webrtc_available is False:
             return None
-        try:
-            if self._webrtc_available is None:
-                # pillow is needed by aiortc to turn the frame into a JPEG; it is
-                # only installed here, not for every user (see manifest.json).
-                await async_process_requirements(
-                    self.hass, DOMAIN, ["aiortc", "pillow"]
-                )
-            from .webrtc import async_get_aiortc_frame
 
-            self._webrtc_available = True
-            return await async_get_aiortc_frame(
-                room_id, socket_url, auth_token, app_token
-            )
-        except (HomeAssistantError, ImportError) as err:
-            self._webrtc_available = False
-            _LOGGER.warning("aiortc is unavailable for live frame capture: %s", err)
-            return None
+        from .webrtc import async_get_go2rtc_frame
+
+        return await async_get_go2rtc_frame(
+            self.hass, room_id, socket_url, auth_token, app_token
+        )
 
     async def _delayed_fetch_latest_image(self):
         """Wait a few seconds then fetch the latest image."""

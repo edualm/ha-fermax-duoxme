@@ -12,11 +12,6 @@ from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.selector import (
-    SelectSelector,
-    SelectSelectorConfig,
-    SelectSelectorMode,
-)
 from homeassistant.helpers.storage import Store
 
 from .const import (
@@ -25,13 +20,11 @@ from .const import (
     CONF_CLIENT_SECRET,
     CONF_ENABLE_LIVE_SNAPSHOT,
     CONF_ENABLE_PUSH_NOTIFICATIONS,
-    CONF_LIVE_SNAPSHOT_BACKEND,
     CONF_UNLOCK_DURATION,
+    DEFAULT_ENABLE_LIVE_SNAPSHOT,
     DEFAULT_UNLOCK_DURATION,
-    DEFAULT_LIVE_SNAPSHOT_BACKEND,
     MAX_UNLOCK_DURATION,
     MIN_UNLOCK_DURATION,
-    LIVE_SNAPSHOT_BACKENDS,
     CONF_FCM_ANDROID_PACKAGE_NAME,
     CONF_FCM_API_KEY,
     CONF_FCM_GCM_SENDER_ID,
@@ -131,9 +124,9 @@ class FermaxDuoxmeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             }
         )
 
-    # FIX (6): re-authentication flow. Setup raises ConfigEntryAuthFailed when
-    # FERMAX rejects the stored credentials (e.g. the password was changed);
-    # Home Assistant then shows a notification that opens this step.
+    # Re-authentication: setup raises ConfigEntryAuthFailed when FERMAX
+    # rejects the stored credentials (e.g. the password was changed), and Home
+    # Assistant then shows a notification that opens this step.
     async def async_step_reauth(
         self, entry_data: Mapping[str, Any]
     ) -> FlowResult:
@@ -264,13 +257,8 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
         # Get the current value of the option, defaulting to True if not set
         enable_push = self.config_entry.options.get(CONF_ENABLE_PUSH_NOTIFICATIONS, True)
         enable_live_snapshot = self.config_entry.options.get(
-            CONF_ENABLE_LIVE_SNAPSHOT, False
+            CONF_ENABLE_LIVE_SNAPSHOT, DEFAULT_ENABLE_LIVE_SNAPSHOT
         )
-        live_snapshot_backend = self.config_entry.options.get(
-            CONF_LIVE_SNAPSHOT_BACKEND, DEFAULT_LIVE_SNAPSHOT_BACKEND
-        )
-        if live_snapshot_backend not in LIVE_SNAPSHOT_BACKENDS:
-            live_snapshot_backend = DEFAULT_LIVE_SNAPSHOT_BACKEND
         unlock_duration = self.config_entry.options.get(
             CONF_UNLOCK_DURATION, DEFAULT_UNLOCK_DURATION
         )
@@ -290,15 +278,6 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     vol.Required(
                         CONF_ENABLE_LIVE_SNAPSHOT, default=enable_live_snapshot
                     ): bool,
-                    vol.Required(
-                        CONF_LIVE_SNAPSHOT_BACKEND, default=live_snapshot_backend
-                    ): SelectSelector(
-                        SelectSelectorConfig(
-                            options=LIVE_SNAPSHOT_BACKENDS,
-                            mode=SelectSelectorMode.LIST,
-                            translation_key=CONF_LIVE_SNAPSHOT_BACKEND,
-                        )
-                    ),
                     vol.Required(
                         CONF_UNLOCK_DURATION, default=unlock_duration
                     ): vol.All(

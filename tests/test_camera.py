@@ -1,8 +1,9 @@
-"""Verify snapshot selection, optional dependencies and fallback behavior."""
+"""Verify live capture, photo refresh timing and the ring-sensor signal."""
 
+import asyncio
 from unittest.mock import AsyncMock, patch
 
-from tests.helpers import HomeAssistantError, IntegrationTestCase
+from tests.helpers import IntegrationTestCase
 
 
 class CameraTests(IntegrationTestCase):
@@ -26,15 +27,14 @@ class CameraTests(IntegrationTestCase):
             )
         )
 
-    async def test_default_uses_fermax_photo_without_starting_webrtc(self):
-        await self.camera._handle_incoming_call(self.notification)
-
-        self.assertEqual(self.camera._image, b"photo")
-        self.capture.assert_not_awaited()
-        self.modules.camera.async_process_requirements.assert_not_awaited()
+    def image_done_signals(self):
+        send = self.modules.camera.async_dispatcher_send
+        return [
+            item for item in send.call_args_list
+            if item.args[1:] == ("fermax_duoxme_call_image_done_existing-entry",)
+        ]
 
     async def test_successful_live_capture_replaces_image_without_fetching_photo(self):
-        self.entry.options["enable_live_snapshot"] = True
         await self.camera._handle_incoming_call(self.notification)
 
         self.capture.assert_awaited_once_with(
@@ -43,27 +43,25 @@ class CameraTests(IntegrationTestCase):
         self.assertEqual(self.camera._image, b"live")
         self.listener._api.async_get_photo_list.assert_not_awaited()
         self.camera.async_write_ha_state.assert_called_once()
+        self.assertEqual(len(self.image_done_signals()), 1)
 
-    async def test_live_failure_or_missing_signaling_falls_back_to_photo(self):
-        self.entry.options["enable_live_snapshot"] = True
+    async def test_live_failure_keeps_image_and_still_releases_ring_sensor(self):
+        self.camera._image = b"previous"
         self.capture.return_value = None
         with self.assertLogs(self.modules.camera.__name__, level="WARNING"):
             await self.camera._handle_incoming_call(self.notification)
-        self.assertEqual(self.camera._image, b"photo")
+        self.assertEqual(self.camera._image, b"previous")
+        # Fetching now would only return the previous visitor's photo.
+        self.listener._api.async_get_photo_list.assert_not_awaited()
         self.capture.reset_mock()
         with self.assertLogs(self.modules.camera.__name__, level="ERROR"):
             await self.camera._handle_incoming_call({})
         self.capture.assert_not_awaited()
 
-    async def test_aiortc_selection_uses_requested_backend(self):
-        self.entry.options.update(
-            {"enable_live_snapshot": True, "live_snapshot_backend": "aiortc"}
-        )
-        self.camera._capture_with_aiortc = AsyncMock(return_value=b"aiortc-frame")
-        await self.camera._handle_incoming_call(self.notification)
-
-        self.capture.assert_not_awaited()
-        self.assertEqual(self.camera._image, b"aiortc-frame")
+        self.capture.side_effect = RuntimeError("go2rtc crashed")
+        with self.assertRaises(RuntimeError):
+            await self.camera._handle_incoming_call(self.notification)
+        self.assertEqual(len(self.image_done_signals()), 3)
 
     async def test_failed_photo_refresh_does_not_erase_live_image(self):
         self.camera._image = b"previous-live-frame"
@@ -74,45 +72,27 @@ class CameraTests(IntegrationTestCase):
         self.assertEqual(self.camera._image, b"previous-live-frame")
         self.camera.async_write_ha_state.assert_not_called()
 
-    async def test_unavailable_aiortc_is_reported_once_and_not_reinstalled(self):
-        self.modules.camera.async_process_requirements.side_effect = HomeAssistantError(
-            "package unavailable"
-        )
-        with self.assertLogs(self.modules.camera.__name__, level="WARNING"):
-            self.assertIsNone(
-                await self.camera._capture_with_aiortc("room", "url", "auth", "app")
-            )
-        self.assertIsNone(
-            await self.camera._capture_with_aiortc("room", "url", "auth", "app")
-        )
-        self.modules.camera.async_process_requirements.assert_awaited_once()
-
-    async def test_aiortc_installs_requirements_only_on_first_use(self):
-        with patch.object(
-            self.modules.webrtc, "async_get_aiortc_frame",
-            new_callable=AsyncMock, return_value=b"frame",
-        ) as capture:
-            for _ in range(2):
-                self.assertEqual(
-                    await self.camera._capture_with_aiortc("room", "url", "auth", "app"),
-                    b"frame",
-                )
-            self.assertEqual(capture.await_count, 2)
-        self.modules.camera.async_process_requirements.assert_awaited_once_with(
-            self.hass, "fermax_duoxme", ["aiortc", "pillow"]
-        )
-
-    async def test_notifications_route_calls_and_other_updates_separately(self):
+    async def test_photo_is_fetched_only_after_call_end(self):
         self.camera._handle_incoming_call = AsyncMock()
         self.camera._delayed_fetch_latest_image = AsyncMock()
         notification = {"FermaxNotificationType": "Call"}
-        self.camera._handle_notification(notification)
-        self.camera._handle_notification({"FermaxNotificationType": "CallEnd"})
-        await self.tasks[0]
-        await self.tasks[1]
+        for kind in ("Call", "CallAttend", "DeviceInfo", None, "CallEnd"):
+            self.camera._handle_notification(
+                notification if kind == "Call" else {"FermaxNotificationType": kind}
+            )
+        await asyncio.gather(*self.tasks)
 
         self.camera._handle_incoming_call.assert_awaited_once_with(notification)
         self.camera._delayed_fetch_latest_image.assert_awaited_once()
+
+    async def test_disabled_live_capture_does_not_join_or_fetch_on_ring(self):
+        self.entry.options["enable_live_snapshot"] = False
+        self.camera._delayed_fetch_latest_image = AsyncMock()
+        self.camera._handle_notification({"FermaxNotificationType": "Call"})
+        await asyncio.gather(*self.tasks)
+        self.assertEqual(self.tasks, [])
+        self.capture.assert_not_awaited()
+        self.camera._delayed_fetch_latest_image.assert_not_awaited()
 
     async def test_delayed_refresh_waits_before_querying_api(self):
         self.camera._fetch_latest_image = AsyncMock()

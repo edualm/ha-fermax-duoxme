@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from tests.helpers import IntegrationTestCase
@@ -17,10 +18,28 @@ class SensorTests(IntegrationTestCase):
             self.modules.sensor.FermaxLastCallSensor(self.listener, self.entry)
         )
 
-    async def test_ring_changes_only_for_call_lifecycle_notifications(self):
+    def ring_sensor(self, live_capture=True):
+        """Create the ring sensor with a fake clock for its timers."""
+        self.entry.options = {"enable_live_snapshot": live_capture}
         sensor = self.attach_entity(
             self.modules.binary_sensor.FermaxCallSensor(self.entry)
         )
+        timers = []
+
+        def call_later(delay, callback):
+            handle = Mock(delay=delay, callback=callback)
+            timers.append(handle)
+            return handle
+
+        sensor.hass = SimpleNamespace(loop=SimpleNamespace(call_later=call_later))
+        return sensor, timers
+
+    @staticmethod
+    def ring(sensor, kind):
+        sensor._handle_notification({"FermaxNotificationType": kind})
+
+    async def test_ring_changes_only_for_call_lifecycle_notifications(self):
+        sensor, timers = self.ring_sensor(live_capture=False)
         for kind, expected in (
             ("Call", True),
             ("DeviceInfo", True),
@@ -29,9 +48,77 @@ class SensorTests(IntegrationTestCase):
             ("Call", True),
             ("CallEnd", False),
         ):
-            sensor._handle_notification({"FermaxNotificationType": kind})
+            self.ring(sensor, kind)
             self.assertEqual(sensor._attr_is_on, expected)
         self.assertEqual(sensor.async_write_ha_state.call_count, 4)
+        self.assertEqual([timer.delay for timer in timers], [120, 120, 120])
+        self.assertTrue(all(timer.cancel.called for timer in timers))
+
+    async def test_ring_waits_for_live_image_before_turning_on(self):
+        sensor, timers = self.ring_sensor()
+        self.ring(sensor, "Call")
+        self.assertFalse(sensor._attr_is_on)
+        self.assertEqual([timer.delay for timer in timers], [10])
+
+        # A repeated Call while waiting does not restart the wait.
+        self.ring(sensor, "Call")
+        self.assertEqual(len(timers), 1)
+
+        sensor._handle_image_done()
+        self.assertTrue(sensor._attr_is_on)
+        timers[0].cancel.assert_called_once()
+        self.assertEqual(timers[1].delay, 120)
+        sensor.async_write_ha_state.assert_called_once()
+
+        # A late signal for the same call changes nothing.
+        sensor._handle_image_done()
+        self.assertEqual(len(timers), 2)
+
+    async def test_ring_turns_on_after_image_wait_expires(self):
+        sensor, timers = self.ring_sensor()
+        self.ring(sensor, "Call")
+        timers[0].callback()
+        self.assertTrue(sensor._attr_is_on)
+        self.assertEqual(timers[1].delay, 120)
+        sensor._handle_image_done()
+        sensor.async_write_ha_state.assert_called_once()
+
+    async def test_ring_stays_off_when_call_ends_before_image(self):
+        for kind in ("CallAttend", "CallEnd"):
+            with self.subTest(kind=kind):
+                sensor, timers = self.ring_sensor()
+                self.ring(sensor, "Call")
+                self.ring(sensor, kind)
+                timers[0].cancel.assert_called_once()
+                sensor._handle_image_done()
+                self.assertFalse(sensor._attr_is_on)
+                self.assertEqual(len(timers), 1)
+                sensor.async_write_ha_state.assert_not_called()
+
+    async def test_ring_turns_off_after_timeout_when_call_end_is_missed(self):
+        sensor, timers = self.ring_sensor(live_capture=False)
+        self.ring(sensor, "Call")
+        self.assertEqual(timers[0].delay, 120)
+        timers[0].callback()
+        self.assertFalse(sensor._attr_is_on)
+        self.assertEqual(sensor.async_write_ha_state.call_count, 2)
+
+        # The next ring turns it on again, so automations trigger.
+        self.ring(sensor, "Call")
+        self.assertTrue(sensor._attr_is_on)
+
+    async def test_ring_subscribes_to_entry_image_signal_and_cancels_on_remove(self):
+        sensor, timers = self.ring_sensor()
+        connect = self.modules.binary_sensor.async_dispatcher_connect
+        connect.reset_mock()
+        await sensor.async_added_to_hass()
+        signals = [item.args[1] for item in connect.call_args_list]
+        self.assertIn("fermax_duoxme_call_image_done_existing-entry", signals)
+
+        self.ring(sensor, "Call")
+        remove = sensor.async_on_remove.call_args_list[-1].args[0]
+        remove()
+        timers[0].cancel.assert_called_once()
 
     async def test_new_call_updates_immediately_and_discards_previous_metadata(self):
         self.sensor._attr_extra_state_attributes = {"photo_id": "previous-photo"}

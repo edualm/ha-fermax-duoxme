@@ -56,19 +56,10 @@
         "title": "Opcions de FERMAX DuoxMe",
         "data": {
           "enable_push_notifications": "Habilitar notificacions del timbre",
-          "enable_live_snapshot": "Captura WebRTC en directe (opcional; es recomana desactivar-la)",
-          "live_snapshot_backend": "Mètode de captura d'imatge en directe",
+          "enable_live_snapshot": "Captura una imatge en directe del visitant quan sona el timbre (go2rtc)",
           "unlock_duration": "Durada d'obertura de la porta (segons)"
         },
-        "description": "Recomanat: deixa desactivada la captura WebRTC en directe i utilitza l'última foto desada per FERMAX. No s'entra a la trucada ni s'instal·len paquets multimèdia opcionals; la foto pot pertànyer a una trucada anterior. Activa les notificacions del timbre per rebre esdeveniments de trucada; si les desactives, només queden els panys. Si actives la captura en directe opcional, tria go2rtc o aiortc; si falla, s'utilitza la foto de FERMAX. La durada d'obertura només controla la indicació de desbloqueig a Home Assistant (d'1 a 30 segons, 2 per defecte), no el pols físic d'obertura."
-      }
-    }
-  },
-  "selector": {
-    "live_snapshot_backend": {
-      "options": {
-        "go2rtc": "go2rtc (inclòs a Home Assistant)",
-        "aiortc": "aiortc (llibreria Python, s'instal·la en fer-la servir)"
+        "description": "Activa les notificacions del timbre per rebre esdeveniments de trucada i les entitats de càmera, timbre i connexió push; si les desactives, només queden els panys. La captura en directe entra breument a la trucada mitjançant go2rtc de Home Assistant per obtenir un fotograma del visitant; FERMAX només ofereix la foto d'una trucada quan aquesta ha acabat, així que sense ella la càmera mostra el visitant anterior mentre sona. El sensor de timbre s'activa quan la imatge és a punt (com a màxim 10 segons després del timbre). La foto de FERMAX es descarrega en arrencar i en acabar cada trucada. La durada d'obertura només controla la indicació de desbloqueig a Home Assistant (d'1 a 30 segons, 2 per defecte), no el pols físic d'obertura."
       }
     }
   }

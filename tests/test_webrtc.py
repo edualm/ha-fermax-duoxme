@@ -4,8 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import importlib.util
 from pathlib import Path
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
 
@@ -407,100 +406,3 @@ class Go2rtcCleanupTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(await self.capture(), b"frame")
         self.assertTrue(self.exited)
-
-
-class AiortcTests(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        self.handlers = {}
-        self.started = asyncio.Event()
-        self.cancelled = asyncio.Event()
-        self.ended = asyncio.Event()
-        self.sio = Mock(emit=AsyncMock())
-        self.peer = Mock(
-            connectionState="connected", setRemoteDescription=AsyncMock(),
-            setLocalDescription=AsyncMock(), createAnswer=AsyncMock(), close=AsyncMock(),
-        )
-
-        def on(event):
-            return lambda fn: self.handlers.setdefault(event, fn)
-
-        self.peer.on.side_effect = on
-        dtls = Mock()
-        dtls.getLocalParameters.return_value.fingerprints = [
-            SimpleNamespace(algorithm="sha-256", value="AA:BB")
-        ]
-        self.peer.getTransceivers.return_value = [
-            SimpleNamespace(receiver=SimpleNamespace(transport=dtls))
-        ]
-        self.track = Mock(kind="video", recv=AsyncMock(return_value=Mock()))
-        frame = self.track.recv.return_value
-        frame.to_image.return_value.save.side_effect = (
-            lambda output, format: output.write(b"jpeg")
-        )
-
-        async def remote_description(description):
-            self.handlers["track"](SimpleNamespace(kind="audio"))
-            self.handlers["track"](self.track)
-            self.handlers["track"](self.track)
-
-        self.peer.setRemoteDescription.side_effect = remote_description
-        aiortc = ModuleType("aiortc")
-        aiortc.RTCPeerConnection = Mock(return_value=self.peer)
-        aiortc.RTCSessionDescription = lambda **kwargs: SimpleNamespace(**kwargs)
-        self.enterContext(patch.dict(sys.modules, {"aiortc": aiortc}))
-
-        @asynccontextmanager
-        async def joined(*args):
-            yield self.sio, {}, self.ended
-
-        self.enterContext(patch.object(webrtc, "_fermax_call", joined))
-        self.enterContext(patch.object(
-            webrtc, "_consume_video", new_callable=AsyncMock, return_value=video_parameters()
-        ))
-
-    async def capture(self):
-        return await webrtc.async_get_aiortc_frame("room", "url", "auth", "app")
-
-    async def waiting_frame(self):
-        self.started.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            self.cancelled.set()
-
-    async def test_video_frame_is_encoded_once_and_peer_is_closed(self):
-        self.assertEqual(await self.capture(), b"jpeg")
-        self.track.recv.assert_awaited_once()
-        self.peer.close.assert_awaited_once()
-        dtls = self.sio.emit.await_args_list[0].args[1]["dtlsParameters"]
-        self.assertEqual(
-            dtls, {"role": "client", "fingerprints": [{"algorithm": "sha-256", "value": "AA:BB"}]}
-        )
-
-    async def test_call_end_cancels_pending_frame_receive_and_closes_peer(self):
-        self.track.recv.side_effect = self.waiting_frame
-        self.ended.set()
-        with self.assertLogs(webrtc.__name__, level="WARNING"):
-            self.assertIsNone(await self.capture())
-        self.assertTrue(self.cancelled.is_set())
-        self.peer.close.assert_awaited_once()
-
-    async def test_negotiation_error_returns_none_and_closes_peer(self):
-        self.peer.setRemoteDescription.side_effect = RuntimeError("invalid offer")
-        with self.assertLogs(webrtc.__name__, level="ERROR"):
-            self.assertIsNone(await self.capture())
-        self.peer.close.assert_awaited_once()
-
-    async def test_external_cancellation_cancels_frame_task_and_closes_peer(self):
-        self.track.recv.side_effect = self.waiting_frame
-        task = asyncio.create_task(self.capture())
-        try:
-            await asyncio.wait_for(self.started.wait(), timeout=1)
-            task.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await task
-            self.assertTrue(self.cancelled.is_set())
-            self.peer.close.assert_awaited_once()
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)

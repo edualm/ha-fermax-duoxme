@@ -36,8 +36,12 @@ class ConfigEntryNotReady(HomeAssistantError):
 
 
 @contextmanager
-def load_components():
-    """Import the production modules with HA and FCM transport APIs mocked."""
+def load_components(real_push_receiver=False):
+    """Import the production modules with HA and FCM transport APIs mocked.
+
+    With ``real_push_receiver`` the installed ``push_receiver`` library is
+    used instead of a stub, to exercise the receiver against real sockets.
+    """
     class ConfigFlow:
         def __init_subclass__(cls, **kwargs):
             super().__init_subclass__()
@@ -62,9 +66,7 @@ def load_components():
         "homeassistant.helpers.aiohttp_client",
         "homeassistant.helpers.dispatcher",
         "homeassistant.helpers.entity_platform",
-        "homeassistant.helpers.selector",
         "homeassistant.helpers.storage",
-        "homeassistant.requirements",
         "homeassistant.util",
         "homeassistant.util.dt",
         "push_receiver",
@@ -86,10 +88,6 @@ def load_components():
     ):
         setattr(exceptions, exception.__name__, exception)
     modules["homeassistant.helpers.aiohttp_client"].async_get_clientsession = Mock()
-    selector = modules["homeassistant.helpers.selector"]
-    selector.SelectSelector = Mock(return_value=str)
-    selector.SelectSelectorConfig = lambda **kwargs: kwargs
-    selector.SelectSelectorMode = SimpleNamespace(LIST="list")
     modules["homeassistant.helpers.entity_platform"].AddEntitiesCallback = Mock
     dispatcher = modules["homeassistant.helpers.dispatcher"]
     dispatcher.async_dispatcher_connect = Mock()
@@ -101,7 +99,6 @@ def load_components():
             async_remove=AsyncMock(),
         )
     )
-    modules["homeassistant.requirements"].async_process_requirements = AsyncMock()
     dt = modules["homeassistant.util.dt"]
     dt.utcnow = Mock(return_value=datetime(2026, 1, 1, tzinfo=timezone.utc))
     dt.parse_datetime = Mock()
@@ -119,8 +116,11 @@ def load_components():
     modules["homeassistant.components.sensor"].SensorDeviceClass = SimpleNamespace(
         TIMESTAMP="timestamp"
     )
-    modules["push_receiver"].PushReceiver = PushReceiver
-    modules["push_receiver.android_fcm_register"].AndroidFCM = Mock()
+    if real_push_receiver:
+        del modules["push_receiver"], modules["push_receiver.android_fcm_register"]
+    else:
+        modules["push_receiver"].PushReceiver = PushReceiver
+        modules["push_receiver.android_fcm_register"].AndroidFCM = Mock()
     package = modules["fermax_test"]
     package.__path__ = [str(COMPONENT_PATH)]
     with patch.dict(sys.modules, modules):

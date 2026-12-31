@@ -56,19 +56,10 @@
         "title": "FERMAX DuoxMe Options",
         "data": {
           "enable_push_notifications": "Enable Doorbell Notifications",
-          "enable_live_snapshot": "Live WebRTC capture (optional; recommended off)",
-          "live_snapshot_backend": "Live image capture method",
+          "enable_live_snapshot": "Capture a live image of the visitor when the doorbell rings (go2rtc)",
           "unlock_duration": "Door unlock duration (seconds)"
         },
-        "description": "Recommended: keep live WebRTC capture disabled and use the latest photo stored by FERMAX. This does not join the call or install optional media packages; the photo may belong to a previous call. Enable doorbell notifications to receive call events; disabling them leaves only the locks. If you enable optional live capture, choose go2rtc or aiortc; failed capture falls back to the FERMAX photo. Unlock duration controls only Home Assistant's unlocked-state indication (1 to 30 seconds, default 2), not the physical door-release pulse."
-      }
-    }
-  },
-  "selector": {
-    "live_snapshot_backend": {
-      "options": {
-        "go2rtc": "go2rtc (bundled with Home Assistant)",
-        "aiortc": "aiortc (Python library, installed on first use)"
+        "description": "Enable doorbell notifications to receive call events and the camera, ring and push-connection entities; disabling them leaves only the locks. Live capture briefly joins the call through Home Assistant's go2rtc to grab one frame of the visitor; FERMAX only provides a call's photo after the call has ended, so without it the camera shows the previous visitor while it rings. The ring sensor turns on once that image is ready (at most 10 seconds after the ring). The FERMAX photo is fetched at startup and after each call ends. Unlock duration controls only Home Assistant's unlocked-state indication (1 to 30 seconds, default 2), not the physical door-release pulse."
       }
     }
   }

@@ -54,21 +54,21 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
-# FIX (token): renew the access token this many seconds before it expires, so
+# Renew the access token this many seconds before it expires, so
 # a request never goes out with a token that expires on the way.
 TOKEN_EXPIRY_MARGIN_SECS = 60
 
-# FIX (processed IDs): only remember the most recent notification IDs. They are
+# Only remember the most recent notification IDs. They are
 # only needed to ignore re-deliveries of recent messages after a reconnect.
 MAX_PERSISTENT_IDS = 100
 
-# FIX (2): back-off between reconnection attempts of the push listener.
+# Back-off between reconnection attempts of the push listener.
 RECONNECT_MIN_DELAY_SECS = 5
 RECONNECT_MAX_DELAY_SECS = 300
 # A connection that lasted at least this long resets the back-off.
 RECONNECT_STABLE_SECS = 300
 
-# FIX (1): how long to wait for the listener thread to finish on stop.
+# How long to wait for the listener thread to finish on stop.
 THREAD_JOIN_TIMEOUT_SECS = 10
 
 
@@ -87,7 +87,7 @@ class _ReceiverStopped(Exception):
 class _StoppablePushReceiver(PushReceiver):
     """PushReceiver that can be stopped from another thread.
 
-    FIX (1): the library has no stop(): listen() loops forever, reconnects on
+    The library has no stop(): listen() loops forever, reconnects on
     its own (sleeping up to 5 minutes with time.sleep) and starts a
     non-daemon timer thread every hour. Its private methods are name-mangled,
     so they are overridden here as ``_PushReceiver__<name>``.
@@ -110,9 +110,26 @@ class _StoppablePushReceiver(PushReceiver):
         # The base __del__ fails if the receiver never connected.
         self.close()
 
+    def _PushReceiver__read(self, size):
+        # The library loops on recv() until it has `size` bytes. When Google
+        # closes the connection recv() returns b"" forever, so that loop spins
+        # at 100% CPU and the reconnect logic never runs (issue #7). Treat an
+        # empty read as a reset: the library then reconnects.
+        buf = b""
+        while len(buf) < size:
+            chunk = self.socket.recv(size - len(buf))
+            if not chunk:
+                raise ConnectionResetError("FCM connection closed by peer")
+            buf += chunk
+        return buf
+
     def _PushReceiver__login(self):
         if self._stop_event.is_set():
             raise _ReceiverStopped
+        if self.socket is not None:
+            # listen() logs in again after a ConnectionResetError without
+            # closing the old socket first.
+            self._PushReceiver__close_socket()
         super()._PushReceiver__login()
         self._on_connection_change(True)
 
@@ -172,21 +189,20 @@ class FermaxPushListener:
         self._api = FermaxApi(session)
         self._oauth_token: Optional[Dict[str, Any]] = None
         self._fcm_credentials: Optional[Dict[str, Any]] = None
-        # FIX (processed IDs): bounded, ordered history instead of an
-        # ever-growing set.
+        # Bounded, ordered history of processed notification IDs.
         self._processed_ids: Deque[str] = deque(maxlen=MAX_PERSISTENT_IDS)
         self._device_id: Optional[str] = None
         self._listener_thread: Optional[threading.Thread] = None
         self._receiver: Optional[_StoppablePushReceiver] = None
         self._stop_event = threading.Event()
         self._push_connected = threading.Event()
-        # FIX (token): serialise token refreshes between camera, lock and ACK.
+        # Serialises token refreshes between camera, lock and ACK.
         self._token_lock = asyncio.Lock()
         self._fcm_registered = False
         self.pairings: List[Dict[str, Any]] = []
         self.ready_event = asyncio.Event()
-        # FIX (3): platforms actually set up, so unload uses these and not
-        # the (possibly just changed) options.
+        # Platforms actually set up, so unload uses these and not the
+        # (possibly just changed) options.
         self.loaded_platforms: List[str] = []
 
         self._token_store = Store(hass, STORAGE_VERSION, STORAGE_KEY_TOKEN)
@@ -223,8 +239,8 @@ class FermaxPushListener:
         payload = {"grant_type": "password", "username": self._config[CONF_USERNAME], "password": self._config[CONF_PASSWORD]}
         _LOGGER.info("Authenticating with username and password...")
         async with self._session.post(OAUTH_TOKEN_URL, headers=headers, data=payload) as resp:
-            # FIX (6): a rejected login is reported as FermaxAuthError so setup
-            # can start a re-authentication flow instead of failing silently.
+            # A rejected login raises FermaxAuthError so setup can start a
+            # re-authentication flow.
             if resp.status in (400, 401, 403):
                 raise FermaxAuthError(f"FERMAX rejected the credentials (HTTP {resp.status})")
             resp.raise_for_status()
@@ -243,9 +259,9 @@ class FermaxPushListener:
             _LOGGER.info("Token refreshed successfully.")
 
     async def _ensure_valid_token(self):
-        # FIX (7): the lock stops two callers from refreshing at the same time
-        # (the second one finds the fresh token), and the margin renews the
-        # token shortly before it expires instead of exactly at expiry.
+        # The lock stops two callers from refreshing at the same time (the
+        # second one finds the fresh token), and the margin renews the token
+        # shortly before it expires.
         async with self._token_lock:
             if not self._oauth_token: await self._load_token()
             if not self._oauth_token:
@@ -264,8 +280,7 @@ class FermaxPushListener:
         await self._ensure_valid_token()
         pairings = await self._api.async_get_pairings(self._oauth_token[CONF_ACCESS_TOKEN])
         if pairings is None:
-            # FIX (6): previously this became an empty list, so setup "worked"
-            # without any lock. Now setup is retried later.
+            # Not an empty account: fail so that setup is retried later.
             raise ConnectionError("Could not fetch pairings from FERMAX.")
         self.pairings = pairings
 
@@ -472,9 +487,7 @@ class FermaxPushListener:
     async def async_setup(self) -> None:
         """Authenticate, register with FCM/FERMAX and fetch pairings.
 
-        FIX (4): this used to run inside the listener thread. If it failed,
-        ready_event was never set and the lock platform waited forever. It now
-        runs in the event loop during setup, so any error makes the whole
+        Runs in the event loop during setup, so any error makes the whole
         setup fail (and be retried) before platforms are loaded.
         """
         await self._ensure_valid_token()
@@ -499,9 +512,9 @@ class FermaxPushListener:
     def _listen_forever(self) -> None:
         """Thread body: keep listening, reconnecting with back-off on errors.
 
-        FIX (2): before, any exception from listen() (no network at startup, a
-        dropped connection during re-login, ...) ended the thread for good and
-        notifications silently stopped until Home Assistant was restarted.
+        Any exception from listen() (no network at startup, a dropped
+        connection during re-login, ...) leads to a new attempt, so the
+        listener does not silently stop.
         """
         delay = RECONNECT_MIN_DELAY_SECS
         while not self._stop_event.is_set():
@@ -563,7 +576,7 @@ class FermaxPushListener:
         # Do not log the payload: it contains private room and socket details.
         _LOGGER.debug("Push notification received. Persistent ID: %s", persistent_id)
 
-        # FIX (processed IDs): the library keeps appending every received ID to
+        # The library keeps appending every received ID to
         # its own list (and sends it on each re-login); keep only the last ones.
         if self._receiver is not None:
             del self._receiver.persistent_ids[:-MAX_PERSISTENT_IDS]
@@ -614,9 +627,8 @@ class FermaxPushListener:
     async def stop(self):
         """Stops the listener gracefully."""
         _LOGGER.info("Stopping Fermax push listener...")
-        # FIX (1): really stop the listener thread. Before, only the FCM token
-        # was de-registered and the old thread kept running after every reload
-        # (e.g. each time the options were changed), duplicating listeners.
+        # Stop the listener thread, so reloads (e.g. option changes) do not
+        # leave duplicate listeners running.
         self._stop_event.set()
         if self._receiver is not None:
             self._receiver.close()
